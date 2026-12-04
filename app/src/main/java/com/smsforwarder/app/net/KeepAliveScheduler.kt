@@ -11,13 +11,13 @@ import com.smsforwarder.app.sms.KeepAliveAlarmReceiver
 
 /**
  * Doze-capable keep-alive for foreground services.
- * Receiver Listen ON uses a short tick so LAN listen survives screen-off / UI swipe;
+ * Receiver Listen ON uses a short radio-poke tick (no unconditional rebind);
  * sender uses a rarer safety net.
  */
 object KeepAliveScheduler {
     private const val REQ = 7101
-    /** Receiver: refresh listen path often enough for peer TCP after OEM sleep. */
-    private const val RECEIVER_INTERVAL_MS = 90_000L
+    /** Receiver: poke Wi‑Fi often enough to beat ~25s STA power-save. */
+    private const val RECEIVER_INTERVAL_MS = 30_000L
     /** Sender: rare safety net if OEM killed the FGS. */
     private const val SENDER_INTERVAL_MS = 15 * 60 * 1000L
 

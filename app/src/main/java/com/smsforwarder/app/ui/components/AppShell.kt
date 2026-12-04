@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
@@ -49,6 +50,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -64,8 +67,12 @@ fun AppShell(
     onThemeMode: (ThemeMode) -> Unit,
     onDebugPing: () -> Unit,
     onCopyDebugLog: () -> Unit,
+    onCopyDebugLogShort: () -> Unit = {},
     onClearDebugLog: () -> Unit = {},
     readDebugLog: () -> String = { "" },
+    expandClipboardLog: () -> Result<String> = {
+        Result.failure(IllegalStateException("Expand not wired"))
+    },
     onChangeRole: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
     pendingSyncCount: Int? = null,
@@ -78,6 +85,9 @@ fun AppShell(
     val pendingUpdate = updateOffer?.available
     var showLogDialog by remember { mutableStateOf(false) }
     var logPreview by remember { mutableStateOf("") }
+    var showExpandDialog by remember { mutableStateOf(false) }
+    var expandPreview by remember { mutableStateOf("") }
+    var expandError by remember { mutableStateOf<String?>(null) }
 
     fun closeDrawer() {
         scope.launch { drawerState.close() }
@@ -112,6 +122,46 @@ fun AppShell(
             },
             dismissButton = {
                 TextButton(onClick = { showLogDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showExpandDialog) {
+        val clipboard = LocalClipboardManager.current
+        AlertDialog(
+            onDismissRequest = { showExpandDialog = false },
+            title = { Text(if (expandError != null) "Expand short log" else "Expanded log") },
+            text = {
+                val scroll = rememberScrollState()
+                Text(
+                    text = expandError ?: expandPreview.ifBlank { "(empty)" },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(scroll),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp
+                    )
+                )
+            },
+            confirmButton = {
+                if (expandError == null && expandPreview.isNotBlank()) {
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(expandPreview))
+                            showExpandDialog = false
+                        }
+                    ) { Text("Copy expanded") }
+                } else {
+                    TextButton(onClick = { showExpandDialog = false }) { Text("OK") }
+                }
+            },
+            dismissButton = {
+                if (expandError == null) {
+                    TextButton(onClick = { showExpandDialog = false }) { Text("Close") }
+                }
             }
         )
     }
@@ -206,11 +256,38 @@ fun AppShell(
                     )
                     NavigationDrawerItem(
                         icon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
-                        label = { Text("Copy debug log") },
+                        label = { Text("Copy short log") },
+                        selected = false,
+                        onClick = {
+                            closeDrawer()
+                            onCopyDebugLogShort()
+                        }
+                    )
+                    NavigationDrawerItem(
+                        icon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                        label = { Text("Copy debug log (full)") },
                         selected = false,
                         onClick = {
                             closeDrawer()
                             onCopyDebugLog()
+                        }
+                    )
+                    NavigationDrawerItem(
+                        icon = { Icon(Icons.Default.UnfoldMore, contentDescription = null) },
+                        label = { Text("Expand clipboard log") },
+                        selected = false,
+                        onClick = {
+                            closeDrawer()
+                            val result = expandClipboardLog()
+                            if (result.isSuccess) {
+                                expandPreview = result.getOrDefault("")
+                                expandError = null
+                            } else {
+                                expandPreview = ""
+                                expandError = result.exceptionOrNull()?.message
+                                    ?: "Could not expand clipboard"
+                            }
+                            showExpandDialog = true
                         }
                     )
                     NavigationDrawerItem(

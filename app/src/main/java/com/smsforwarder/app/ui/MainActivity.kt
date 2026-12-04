@@ -90,24 +90,27 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        val prefs = (application as? SmsForwarderApp)?.prefs
-        if (prefs != null && !UpdateLock.isActive(prefs)) {
-            when (prefs.role) {
-                AppRole.RECEIVER -> {
-                    ServiceWatchdog.scheduleSoon(applicationContext)
-                    runCatching {
-                        if (prefs.receiveEnabled) {
-                            ReceiveForegroundService.forceRebind(applicationContext)
-                        } else {
-                            ReceiveForegroundService.ensure(applicationContext)
+        // Skip config-change recreate (rotation/theme) — only real finish / task leave.
+        if (isFinishing) {
+            val prefs = (application as? SmsForwarderApp)?.prefs
+            if (prefs != null && !UpdateLock.isActive(prefs)) {
+                when (prefs.role) {
+                    AppRole.RECEIVER -> {
+                        ServiceWatchdog.scheduleSoon(applicationContext)
+                        runCatching {
+                            if (prefs.receiveEnabled) {
+                                ReceiveForegroundService.radioPoke(applicationContext)
+                            } else {
+                                ReceiveForegroundService.ensure(applicationContext)
+                            }
                         }
                     }
+                    AppRole.SENDER -> if (prefs.senderEnabled && prefs.endpointConfigured) {
+                        ServiceWatchdog.scheduleSoon(applicationContext)
+                        runCatching { SenderKeepAliveService.ensure(applicationContext) }
+                    }
+                    else -> Unit
                 }
-                AppRole.SENDER -> if (prefs.senderEnabled && prefs.endpointConfigured) {
-                    ServiceWatchdog.scheduleSoon(applicationContext)
-                    runCatching { SenderKeepAliveService.ensure(applicationContext) }
-                }
-                else -> Unit
             }
         }
         super.onDestroy()
@@ -190,6 +193,42 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    fun copyDebugLogShort() {
+        val raw = AgentDebugLog.readAll(this)
+        if (raw.isBlank()) {
+            Toast.makeText(
+                this,
+                "No debug log yet — toggle listen / Sync now, then Copy again",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val compact = AgentDebugLog.exportCompact(this)
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("debug-log-short", compact))
+        val lines = raw.lines().count { it.isNotBlank() }
+        Toast.makeText(
+            this,
+            "Short log copied ($lines lines, ${raw.length} → ${compact.length} chars) — paste in chat",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /** Expand clipboard short log (or raw NDJSON) for preview / re-copy. */
+    fun expandClipboardDebugLog(): Result<String> {
+        val cm = getSystemService(ClipboardManager::class.java)
+        val text = cm.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(this)
+            ?.toString()
+            .orEmpty()
+        if (text.isBlank()) {
+            return Result.failure(IllegalStateException("Clipboard is empty — copy a short log first"))
+        }
+        return runCatching { AgentDebugLog.importCompact(text) }
+    }
+
     fun clearDebugLog() {
         AgentDebugLog.clear(this)
         Toast.makeText(this, "Debug log cleared", Toast.LENGTH_SHORT).show()
@@ -264,11 +303,8 @@ private fun AppRoot(
                 val role = vm.state.value.role
                 vm.refreshNetworkIdentity()
                 if (role == AppRole.RECEIVER) {
-                    if (vm.state.value.receiveEnabled) {
-                        ReceiveForegroundService.forceRebind(activity)
-                    } else {
-                        ReceiveForegroundService.ensure(activity)
-                    }
+                    // Soft ensure on resume — hard rebind only via Restart listen / toggle.
+                    ReceiveForegroundService.ensure(activity)
                     vm.refreshPairingQr()
                 }
             }
@@ -331,8 +367,10 @@ private fun AppRoot(
             onThemeMode = vm::setThemeMode,
             onDebugPing = { activity.sendDebugPing() },
             onCopyDebugLog = { activity.copyDebugLog() },
+            onCopyDebugLogShort = { activity.copyDebugLogShort() },
             onClearDebugLog = { activity.clearDebugLog() },
             readDebugLog = { activity.readDebugLogText() },
+            expandClipboardLog = { activity.expandClipboardDebugLog() },
             onChooseSender = {
                 requestSenderPermissions()
                 vm.setRole(AppRole.SENDER)
@@ -388,8 +426,10 @@ private fun AppRoot(
             onThemeMode = vm::setThemeMode,
             onSendDebugPing = { activity.sendDebugPing() },
             onCopyDebugLog = { activity.copyDebugLog() },
+            onCopyDebugLogShort = { activity.copyDebugLogShort() },
             onClearDebugLog = { activity.clearDebugLog() },
             readDebugLog = { activity.readDebugLogText() },
+            expandClipboardLog = { activity.expandClipboardDebugLog() },
             onChangeRole = { vm.setRole(AppRole.NONE) },
             onDrainOutbox = { vm.drainOutbox(activity) },
             onStartHotspot = {
@@ -498,8 +538,10 @@ private fun AppRoot(
                     onThemeMode = vm::setThemeMode,
                     onSendDebugPing = { activity.sendDebugPing() },
                     onCopyDebugLog = { activity.copyDebugLog() },
+                    onCopyDebugLogShort = { activity.copyDebugLogShort() },
                     onClearDebugLog = { activity.clearDebugLog() },
                     readDebugLog = { activity.readDebugLogText() },
+                    expandClipboardLog = { activity.expandClipboardDebugLog() },
                     onChangeRole = { vm.setRole(AppRole.NONE) }
                 )
             }

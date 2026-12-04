@@ -1,12 +1,11 @@
 {
-  "versionCode": 68,
-  "versionName": "3.1.43-lan",
-  "apkAsset": "SMS-Forwarder-3.1.43-lan.apk",
+  "versionCode": 72,
+  "versionName": "3.1.47-lan",
+  "apkAsset": "SMS-Forwarder-3.1.47-lan.apk",
   "forceUpdate": false,
   "changelog": [
-    "Receiver: HIGH_PERF Wi‑Fi lock + session wake while Listen ON (screen-off LAN)",
-    "Receiver: force rebind on swipe / resume / ~90s Doze keep-alive",
-    "Receiver: notification LAN OK only after recent peer hit; Self OK for hairpin",
-    "Receiver: prompt unrestricted battery when enabling Listen"
+    "Receiver: bind grace on soft dead-socket rebind; idle rebind only when hairpin bad",
+    "Receiver: shared hairpin probe for poke + ensure notification consistency",
+    "Includes 3.1.44–46: rebind-storm fix, short log, loopback-alive poke"
   ]
 }

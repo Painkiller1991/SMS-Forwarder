@@ -11,7 +11,7 @@ import com.smsforwarder.app.net.ReceiveForegroundService
 import com.smsforwarder.app.net.SenderKeepAliveService
 import com.smsforwarder.app.update.UpdateLock
 
-/** Doze-capable wake: receiver force-rebinds listen; sender restarts keep-alive if killed. */
+/** Doze-capable wake: receiver radio-pokes listen; sender restarts keep-alive if killed. */
 class KeepAliveAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.applicationContext as? SmsForwarderApp ?: return
@@ -30,8 +30,8 @@ class KeepAliveAlarmReceiver : BroadcastReceiver() {
         when (prefs.role) {
             AppRole.RECEIVER -> {
                 if (prefs.receiveEnabled) {
-                    // Force rebind — soft ensure trusts hairpin and can leave peer TCP dead.
-                    ReceiveForegroundService.forceRebind(context)
+                    // Soft ensure + outbound poke — never unconditional force rebind.
+                    ReceiveForegroundService.radioPoke(context)
                     // Keep-alive must NOT reschedule idle rebind (would push 12h forever).
                     KeepAliveScheduler.schedule(context)
                 } else {

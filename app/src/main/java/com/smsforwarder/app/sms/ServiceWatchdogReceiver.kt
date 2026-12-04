@@ -30,9 +30,9 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
                     runId = "lan-recv"
                 )
                 // #endregion
-                // Hard rebind after UI close — soft ensure can leave peer TCP dead while self-/health is green.
+                // Soft ensure + radio poke — hard rebind while alive opens peer TCP gaps.
                 if (prefs.receiveEnabled) {
-                    ReceiveForegroundService.forceRebind(context)
+                    ReceiveForegroundService.radioPoke(context)
                 } else {
                     ReceiveForegroundService.ensure(context)
                 }

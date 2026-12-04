@@ -125,11 +125,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!UpdateLock.isActive(prefs)) {
             if (prefs.role == AppRole.RECEIVER) {
+                ReceiveForegroundService.ensure(application)
                 if (prefs.receiveEnabled) {
-                    ReceiveForegroundService.forceRebind(application)
                     IdleRebindScheduler.ensureScheduled(application)
-                } else {
-                    ReceiveForegroundService.ensure(application)
                 }
             }
             if (prefs.role == AppRole.SENDER && prefs.senderEnabled && prefs.endpointConfigured) {

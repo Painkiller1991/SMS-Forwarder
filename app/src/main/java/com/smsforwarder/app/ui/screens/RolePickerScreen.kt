@@ -47,8 +47,10 @@ fun RolePickerScreen(
     onThemeMode: (ThemeMode) -> Unit,
     onDebugPing: () -> Unit,
     onCopyDebugLog: () -> Unit,
+    onCopyDebugLogShort: () -> Unit,
     onClearDebugLog: () -> Unit,
     readDebugLog: () -> String,
+    expandClipboardLog: () -> Result<String>,
     onChooseSender: () -> Unit,
     onChooseReceiver: () -> Unit
 ) {
@@ -66,8 +68,10 @@ fun RolePickerScreen(
         onThemeMode = onThemeMode,
         onDebugPing = onDebugPing,
         onCopyDebugLog = onCopyDebugLog,
+        onCopyDebugLogShort = onCopyDebugLogShort,
         onClearDebugLog = onClearDebugLog,
         readDebugLog = readDebugLog,
+        expandClipboardLog = expandClipboardLog,
         onChangeRole = null
     ) { padding ->
         Column(

@@ -95,8 +95,10 @@ fun ReceiverScreen(
     onThemeMode: (ThemeMode) -> Unit,
     onSendDebugPing: () -> Unit,
     onCopyDebugLog: () -> Unit,
+    onCopyDebugLogShort: () -> Unit,
     onClearDebugLog: () -> Unit,
     readDebugLog: () -> String,
+    expandClipboardLog: () -> Result<String>,
     onChangeRole: () -> Unit
 ) {
     val qrBitmap: Bitmap? = remember(state.pairingPayload) {
@@ -190,8 +192,10 @@ fun ReceiverScreen(
         onThemeMode = onThemeMode,
         onDebugPing = onSendDebugPing,
         onCopyDebugLog = onCopyDebugLog,
+        onCopyDebugLogShort = onCopyDebugLogShort,
         onClearDebugLog = onClearDebugLog,
         readDebugLog = readDebugLog,
+        expandClipboardLog = expandClipboardLog,
         onChangeRole = onChangeRole,
         onOpenHistory = onOpenHistory
     ) { padding ->

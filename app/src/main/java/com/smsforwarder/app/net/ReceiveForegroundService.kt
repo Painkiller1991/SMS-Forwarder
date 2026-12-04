@@ -55,7 +55,10 @@ class ReceiveForegroundService : Service() {
     private var boundHost: String? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var vpnCallback: ConnectivityManager.NetworkCallback? = null
+    /** Sticky requestNetwork hold so the system keeps Wi‑Fi for this app while Listen ON. */
+    private var wifiHoldCallback: ConnectivityManager.NetworkCallback? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var sessionWakeLock: PowerManager.WakeLock? = null
     private var lastStatus: String = ""
     private var lastTitle: String = ""
@@ -139,28 +142,37 @@ class ReceiveForegroundService : Service() {
                 if (listenOn) beginListening(forceRebind = true) else showOffStatus()
                 return START_STICKY
             }
+            ACTION_RADIO_POKE -> {
+                if (listenOn) beginListening(forceRebind = false, radioPoke = true) else showOffStatus()
+                return START_STICKY
+            }
             ACTION_ENSURE -> {
                 if (listenOn) beginListening(forceRebind = false) else showOffStatus()
                 return START_STICKY
             }
             else -> {
-                // Default start (Receive ON) always hard-rebinds.
-                if (listenOn) beginListening(forceRebind = true) else showOffStatus()
+                // Soft ensure by default — hard rebind only via ACTION_FORCE_REBIND / toggle.
+                if (listenOn) beginListening(forceRebind = false) else showOffStatus()
             }
         }
         return START_STICKY
     }
 
-    private fun beginListening(forceRebind: Boolean) {
+    private fun beginListening(forceRebind: Boolean, radioPoke: Boolean = false) {
         publishStatus(force = true)
         acquireWifiLock()
+        acquireMulticastLock()
         acquireSessionWakeLock()
         registerNetworkCallback()
+        acquireWifiNetworkHold()
         LastInboundStore.seedIfMissing(this)
         KeepAliveScheduler.schedule(this)
         // Do not push the 12h alarm forward on every ENSURE — only arm if missing.
         IdleRebindScheduler.ensureScheduled(this)
-        scope.launch { ensureListeningSafe(updateUi = true, forceRebind = forceRebind) }
+        scope.launch {
+            ensureListeningSafe(updateUi = true, forceRebind = forceRebind)
+            if (radioPoke) pokeRadioKeepAlive()
+        }
         handler.removeCallbacks(watchdog)
         handler.postDelayed(watchdog, WATCHDOG_MS)
     }
@@ -176,7 +188,9 @@ class ReceiveForegroundService : Service() {
         KeepAliveScheduler.cancel(this)
         IdleRebindScheduler.cancel(this)
         unregisterNetworkCallbacks()
+        releaseWifiNetworkHold()
         releaseWifiLock()
+        releaseMulticastLock()
         releaseSessionWakeLock()
         scope.launch {
             listenMutex.withLock { stopLanServerQuiet() }
@@ -194,12 +208,17 @@ class ReceiveForegroundService : Service() {
         )
         if (ListenFlag.read(this)) {
             acquireWifiLock()
+            acquireMulticastLock()
             acquireSessionWakeLock()
+            acquireWifiNetworkHold()
             KeepAliveScheduler.schedule(this)
             IdleRebindScheduler.ensureScheduled(this)
             ServiceWatchdog.scheduleSoon(this)
-            // Hard rebind on swipe — soft ensure trusts hairpin and can leave peer TCP dead.
-            scope.launch { ensureListeningSafe(updateUi = false, forceRebind = true) }
+            // Soft ensure + radio poke — hard rebind while alive causes peer TCP gaps.
+            scope.launch {
+                ensureListeningSafe(updateUi = false, forceRebind = false)
+                pokeRadioKeepAlive()
+            }
         }
         publishStatus(force = true)
         super.onTaskRemoved(rootIntent)
@@ -313,6 +332,107 @@ class ReceiveForegroundService : Service() {
             }
         }.onFailure { Log.w(TAG, "Session wake lock release failed", it) }
         sessionWakeLock = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        runCatching {
+            multicastLock = wm.createMulticastLock("smsforwarder:lan_listen").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            AgentDebugLog.log(
+                hypothesisId = "LAN",
+                location = "ReceiveForegroundService.acquireMulticastLock",
+                message = "Multicast lock acquired",
+                runId = "lan-calm"
+            )
+        }.onFailure {
+            Log.w(TAG, "Multicast lock acquire failed", it)
+            multicastLock = null
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            multicastLock?.let { lock ->
+                if (lock.isHeld) lock.release()
+            }
+        }.onFailure { Log.w(TAG, "Multicast lock release failed", it) }
+        multicastLock = null
+    }
+
+    /** Sticky requestNetwork(WIFI) — tells the system this app needs Wi‑Fi while listening. */
+    private fun acquireWifiNetworkHold() {
+        if (wifiHoldCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                AgentDebugLog.log(
+                    hypothesisId = "LAN",
+                    location = "ReceiveForegroundService.wifiHold",
+                    message = "Wi‑Fi network hold available",
+                    runId = "lan-calm"
+                )
+            }
+        }
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching {
+            cm.requestNetwork(req, cb)
+            wifiHoldCallback = cb
+        }.onFailure {
+            Log.w(TAG, "Wi‑Fi network hold request failed", it)
+            wifiHoldCallback = null
+        }
+    }
+
+    private fun releaseWifiNetworkHold() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        wifiHoldCallback?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
+        wifiHoldCallback = null
+    }
+
+    /**
+     * Outbound self-probe to kick STA power-save without tearing down the listen socket.
+     * Force-rebinds only when loopback proves the process is dead (not on hairpin-only fail).
+     */
+    private suspend fun pokeRadioKeepAlive() {
+        if (!ListenFlag.read(this)) return
+        var loopbackOk = false
+        var lanOk = false
+        withBriefWake {
+            val port = server?.listeningPort?.takeIf { it > 0 } ?: ReceiveServer.DEFAULT_PORT
+            lanOk = probeHairpin(port)
+            loopbackOk = probeHttpHealth("127.0.0.1", port, timeoutMs = 400)
+            if (WifiIp.localIpv4(this) != null) {
+                lanReachable = lanOk
+            } else {
+                lanReachable = if (loopbackOk) null else false
+            }
+            AgentDebugLog.log(
+                hypothesisId = "LAN",
+                location = "ReceiveForegroundService.pokeRadioKeepAlive",
+                message = "Radio poke",
+                data = mapOf(
+                    "lanOk" to lanOk,
+                    "loopbackOk" to loopbackOk,
+                    "serverUp" to (server != null),
+                    "lanReachable" to (lanReachable?.toString() ?: "null")
+                ),
+                runId = "lan-calm"
+            )
+        }
+        // Hairpin fail alone must not tear down a healthy listen socket.
+        if (server == null || !loopbackOk) {
+            if (!withinBindGrace()) {
+                ensureListeningSafe(updateUi = true, forceRebind = true)
+            }
+        }
+        handler.post { updateListeningNotification(force = true) }
     }
 
     private fun publishStatus(force: Boolean = false) {
@@ -494,9 +614,26 @@ class ReceiveForegroundService : Service() {
         }.getOrDefault(false)
     }
 
+    /** Self-connect via Wi‑Fi IP / bound host — for notification only, not rebind decisions. */
+    private fun probeHairpin(port: Int): Boolean {
+        val lanIp = WifiIp.localIpv4(this)
+        if (probeLanHttp(port) || probeLanTcp(port)) return true
+        if (isRealLanIp(boundHost) && boundHost != lanIp &&
+            probeHttpHealth(boundHost!!, port)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun withinBindGrace(): Boolean =
+        lastBindElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() - lastBindElapsedMs < BIND_GRACE_MS
+
     /**
-     * Peer-visible LAN health matching what the sender probes.
-     * Loopback success alone is not enough when a Wi‑Fi IP is available.
+     * Process-alive check for soft ensure / keep-alive.
+     * Loopback OK ⇒ socket is accepting (do not tear down on OEM hairpin blocks).
+     * Hairpin updates [lanReachable] for notification only.
      */
     private fun isServerAlive(): Boolean {
         val s = server ?: run {
@@ -508,32 +645,23 @@ class ReceiveForegroundService : Service() {
         val loopbackOk = probeHttpHealth("127.0.0.1", port, timeoutMs = 400)
 
         if (!lanIp.isNullOrBlank()) {
-            if (probeLanHttp(port) || probeLanTcp(port) ||
-                (isRealLanIp(boundHost) && boundHost != lanIp && probeHttpHealth(boundHost!!, port))
-            ) {
-                lanReachable = true
-                return true
+            val hairpinOk = probeHairpin(port)
+            lanReachable = hairpinOk
+            if (!hairpinOk) {
+                AgentDebugLog.log(
+                    hypothesisId = "RECV_CLOSED",
+                    location = "ReceiveForegroundService.isServerAlive",
+                    message = "LAN hairpin failed (loopback=$loopbackOk) — keep socket if loopback OK",
+                    data = mapOf(
+                        "lanIp" to lanIp,
+                        "bound" to (boundHost ?: "none"),
+                        "port" to port,
+                        "loopbackOk" to loopbackOk
+                    ),
+                    runId = "lan-calm"
+                )
             }
-            lanReachable = false
-            AgentDebugLog.log(
-                hypothesisId = "RECV_CLOSED",
-                location = "ReceiveForegroundService.isServerAlive",
-                message = "LAN /health failed (loopback=$loopbackOk)",
-                data = mapOf(
-                    "lanIp" to lanIp,
-                    "bound" to (boundHost ?: "none"),
-                    "port" to port,
-                    "loopbackOk" to loopbackOk
-                ),
-                runId = "lan-calm"
-            )
-            // Grace after bind: avoid rebind storms when OEM hairpin blocks self-connect briefly.
-            if (loopbackOk &&
-                SystemClock.elapsedRealtime() - lastBindElapsedMs < BIND_GRACE_MS
-            ) {
-                return true
-            }
-            return false
+            return loopbackOk
         }
 
         // No Wi‑Fi IP — cannot prove peer reachability; keep socket if loopback answers.
@@ -626,6 +754,20 @@ class ReceiveForegroundService : Service() {
         val host = desiredBindHost()
 
         if (forceRebind) {
+            val aliveNow = server != null && isServerAlive()
+            val sinceBind = SystemClock.elapsedRealtime() - lastBindElapsedMs
+            // Collapse stacked swipe/watchdog/resume force storms while socket is healthy.
+            if (aliveNow && sinceBind < FORCE_REBIND_DEBOUNCE_MS) {
+                AgentDebugLog.log(
+                    hypothesisId = "RECV_FORCE",
+                    location = "ReceiveForegroundService.ensureListening",
+                    message = "Force rebind debounced",
+                    data = mapOf("sinceBindMs" to sinceBind),
+                    runId = "lan-calm"
+                )
+                if (updateUi) handler.post { updateListeningNotification(force = false) }
+                return
+            }
             AgentDebugLog.log(
                 hypothesisId = "RECV_FORCE",
                 location = "ReceiveForegroundService.ensureListening",
@@ -634,7 +776,7 @@ class ReceiveForegroundService : Service() {
                     "was" to (boundHost ?: "none"),
                     "want" to host,
                     "vpn" to LanNetwork.vpnActive(this),
-                    "alive" to (server != null && isServerAlive())
+                    "alive" to aliveNow
                 ),
                 runId = "lan-calm"
             )
@@ -644,14 +786,20 @@ class ReceiveForegroundService : Service() {
 
         if (server != null && boundHost == host) {
             if (isServerAlive()) {
-                // Hairpin OK is not peer proof — refresh socket after long idle without inbound.
+                // Refresh only when hairpin looks bad and no recent peer (quiet + healthy = keep).
                 val idleMs = SystemClock.elapsedRealtime() - lastBindElapsedMs
-                if (idleMs >= IDLE_FORCE_REBIND_MS && !peerRecentlyHeard()) {
+                if (idleMs >= IDLE_FORCE_REBIND_MS &&
+                    !peerRecentlyHeard() &&
+                    lanReachable != true
+                ) {
                     AgentDebugLog.log(
                         hypothesisId = "RECV_FORCE",
                         location = "ReceiveForegroundService.ensureListening",
-                        message = "Idle force rebind (self OK, no recent peer)",
-                        data = mapOf("idleMs" to idleMs),
+                        message = "Idle force rebind (hairpin bad, no recent peer)",
+                        data = mapOf(
+                            "idleMs" to idleMs,
+                            "lanReachable" to (lanReachable?.toString() ?: "null")
+                        ),
                         runId = "lan-calm"
                     )
                     startLanServer(updateUi = true, forceRebind = true)
@@ -660,7 +808,20 @@ class ReceiveForegroundService : Service() {
                 if (updateUi) handler.post { updateListeningNotification(force = false) }
                 return
             }
-            // Same host string but dead socket — rebind.
+            // Same host but loopback dead — rebind, unless still within post-bind grace.
+            if (withinBindGrace()) {
+                AgentDebugLog.log(
+                    hypothesisId = "RECV_FORCE",
+                    location = "ReceiveForegroundService.ensureListening",
+                    message = "Dead-socket rebind skipped (bind grace)",
+                    data = mapOf(
+                        "sinceBindMs" to (SystemClock.elapsedRealtime() - lastBindElapsedMs)
+                    ),
+                    runId = "lan-calm"
+                )
+                if (updateUi) handler.post { updateListeningNotification(force = false) }
+                return
+            }
             startLanServer(updateUi = true, forceRebind = true)
             return
         }
@@ -742,7 +903,9 @@ class ReceiveForegroundService : Service() {
         KeepAliveScheduler.cancel(this)
         IdleRebindScheduler.cancel(this)
         unregisterNetworkCallbacks()
+        releaseWifiNetworkHold()
         releaseWifiLock()
+        releaseMulticastLock()
         releaseSessionWakeLock()
         runBlocking {
             listenMutex.withLock { stopLanServerQuiet() }
@@ -756,7 +919,9 @@ class ReceiveForegroundService : Service() {
         handler.removeCallbacks(debounceEnsure)
         handler.removeCallbacks(bindRetry)
         unregisterNetworkCallbacks()
+        releaseWifiNetworkHold()
         releaseWifiLock()
+        releaseMulticastLock()
         releaseSessionWakeLock()
         runBlocking {
             listenMutex.withLock { stopLanServerQuiet() }
@@ -783,6 +948,8 @@ class ReceiveForegroundService : Service() {
         private const val WATCHDOG_MS = 75_000L
         /** Soft ensure: force rebind when socket has been up this long without peer inbound. */
         private const val IDLE_FORCE_REBIND_MS = 3 * 60_000L
+        /** Collapse stacked hard rebinds while the listen socket is still healthy. */
+        private const val FORCE_REBIND_DEBOUNCE_MS = 5_000L
         /** Notification "LAN OK" only after a peer hit within this window. */
         private const val PEER_OK_WINDOW_MS = 5 * 60_000L
         private const val BIND_GRACE_MS = 8_000L
@@ -794,6 +961,7 @@ class ReceiveForegroundService : Service() {
         const val ACTION_STOP = "com.smsforwarder.app.STOP_RECEIVE"
         const val ACTION_ENSURE = "com.smsforwarder.app.ENSURE_RECEIVE"
         const val ACTION_FORCE_REBIND = "com.smsforwarder.app.FORCE_REBIND_RECEIVE"
+        const val ACTION_RADIO_POKE = "com.smsforwarder.app.RADIO_POKE_RECEIVE"
         const val ACTION_TEARDOWN = "com.smsforwarder.app.TEARDOWN_RECEIVE"
 
         fun start(context: Context) {
@@ -820,6 +988,19 @@ class ReceiveForegroundService : Service() {
                 context,
                 Intent(context, ReceiveForegroundService::class.java).apply {
                     action = ACTION_FORCE_REBIND
+                }
+            )
+        }
+
+        /**
+         * Soft ensure + outbound self-probe to keep STA out of power-save.
+         * Does not tear down a healthy listen socket.
+         */
+        fun radioPoke(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, ReceiveForegroundService::class.java).apply {
+                    action = ACTION_RADIO_POKE
                 }
             )
         }
