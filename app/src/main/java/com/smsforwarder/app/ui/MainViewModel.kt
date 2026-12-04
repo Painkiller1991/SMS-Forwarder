@@ -125,9 +125,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!UpdateLock.isActive(prefs)) {
             if (prefs.role == AppRole.RECEIVER) {
-                ReceiveForegroundService.ensure(application)
                 if (prefs.receiveEnabled) {
+                    ReceiveForegroundService.forceRebind(application)
                     IdleRebindScheduler.ensureScheduled(application)
+                } else {
+                    ReceiveForegroundService.ensure(application)
                 }
             }
             if (prefs.role == AppRole.SENDER && prefs.senderEnabled && prefs.endpointConfigured) {
@@ -631,6 +633,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         if (enabled) {
             prefs.paired = true
+            // Resurface battery banner — unrestricted is required for background LAN.
+            prefs.batteryBannerSnoozeUntil = 0L
             // Hard rebind so VPN off → toggle ON recovers without force-close.
             ReceiveForegroundService.forceRebind(context)
             KeepAliveScheduler.schedule(context)

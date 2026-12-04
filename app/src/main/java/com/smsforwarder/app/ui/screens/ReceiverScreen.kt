@@ -246,7 +246,7 @@ fun ReceiverScreen(
                             Text("Listening port", fontWeight = FontWeight.SemiBold)
                             Text(
                                 if (state.receiveEnabled) {
-                                    "Receiving on port ${ReceiveServer.DEFAULT_PORT}"
+                                    "Receiving on port ${ReceiveServer.DEFAULT_PORT} — keep battery unrestricted so sender can reach you with the app closed"
                                 } else {
                                     "OFF — sender cannot reach this phone"
                                 },
@@ -314,7 +314,7 @@ fun ReceiverScreen(
                         Text("Background battery", fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Apps → SMS Forwarder → Battery → Unrestricted. Then check OEM keep-alive settings.",
+                            "Required for background LAN: Apps → SMS Forwarder → Battery → Unrestricted. Without this, the sender often times out until you open the receiver app.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

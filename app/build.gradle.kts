@@ -22,8 +22,8 @@ android {
         applicationId = "com.smsforwarder.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 67
-        versionName = "3.1.42-lan"
+        versionCode = 68
+        versionName = "3.1.43-lan"
     }
 
     signingConfigs {

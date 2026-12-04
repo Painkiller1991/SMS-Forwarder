@@ -56,6 +56,7 @@ class ReceiveForegroundService : Service() {
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var vpnCallback: ConnectivityManager.NetworkCallback? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var sessionWakeLock: PowerManager.WakeLock? = null
     private var lastStatus: String = ""
     private var lastTitle: String = ""
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -64,7 +65,10 @@ class ReceiveForegroundService : Service() {
     @Volatile private var pendingUpdateUi = false
     @Volatile private var pendingForceRebind = false
     @Volatile private var tearingDown = false
-    /** Peer-visible LAN /health result for notification honesty (null = unknown / no Wi‑Fi IP). */
+    /**
+     * Self hairpin /health (null = unknown / no Wi‑Fi IP).
+     * Not proof that a peer sender can connect — see [peerRecentlyHeard].
+     */
     @Volatile private var lanReachable: Boolean? = null
     @Volatile private var lastBindElapsedMs: Long = 0L
 
@@ -150,6 +154,7 @@ class ReceiveForegroundService : Service() {
     private fun beginListening(forceRebind: Boolean) {
         publishStatus(force = true)
         acquireWifiLock()
+        acquireSessionWakeLock()
         registerNetworkCallback()
         LastInboundStore.seedIfMissing(this)
         KeepAliveScheduler.schedule(this)
@@ -172,6 +177,7 @@ class ReceiveForegroundService : Service() {
         IdleRebindScheduler.cancel(this)
         unregisterNetworkCallbacks()
         releaseWifiLock()
+        releaseSessionWakeLock()
         scope.launch {
             listenMutex.withLock { stopLanServerQuiet() }
             handler.post { publishStatus(force = true) }
@@ -188,10 +194,12 @@ class ReceiveForegroundService : Service() {
         )
         if (ListenFlag.read(this)) {
             acquireWifiLock()
+            acquireSessionWakeLock()
             KeepAliveScheduler.schedule(this)
             IdleRebindScheduler.ensureScheduled(this)
             ServiceWatchdog.scheduleSoon(this)
-            scope.launch { ensureListeningSafe(updateUi = false, forceRebind = false) }
+            // Hard rebind on swipe — soft ensure trusts hairpin and can leave peer TCP dead.
+            scope.launch { ensureListeningSafe(updateUi = false, forceRebind = true) }
         }
         publishStatus(force = true)
         super.onTaskRemoved(rootIntent)
@@ -215,23 +223,37 @@ class ReceiveForegroundService : Service() {
         val port = server?.listeningPort ?: ReceiveServer.DEFAULT_PORT
         val vpn = if (LanNetwork.vpnActive(this)) " (VPN)" else ""
         if (server == null) return "Starting… $ip:$port"
-        val lan = when (lanReachable) {
-            true -> " · LAN OK"
-            false -> " · recovering"
-            null -> ""
+        // Hairpin self-/health ≠ peer reachability; only show LAN OK after recent inbound.
+        val lan = when {
+            peerRecentlyHeard() -> " · LAN OK"
+            lanReachable == true -> " · Self OK"
+            lanReachable == false -> " · recovering"
+            else -> ""
         }
         return "Listening $ip:$port$vpn$lan"
+    }
+
+    private fun peerRecentlyHeard(): Boolean {
+        val last = LastInboundStore.lastAt(this)
+        if (last <= 0L || last == LastInboundStore.CORRUPT) return false
+        if (System.currentTimeMillis() - last > PEER_OK_WINDOW_MS) return false
+        // seedIfMissing writes "now" at listen ON — that is not a real peer hit.
+        if (lastBindElapsedMs > 0L) {
+            val bindWallMs =
+                System.currentTimeMillis() - (SystemClock.elapsedRealtime() - lastBindElapsedMs)
+            if (last <= bindWallMs + 2_000L) return false
+        }
+        return true
     }
 
     @Suppress("DEPRECATION")
     private fun acquireWifiLock() {
         if (wifiLock?.isHeld == true) return
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
+        // HIGH_PERF: LOW_LATENCY is inactive when screen off / app not foreground — the failure window.
+        val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        val pm = getSystemService(PowerManager::class.java)
+        val interactive = pm?.isInteractive == true
         runCatching {
             wifiLock = wm.createWifiLock(mode, "smsforwarder:lan_listen").apply {
                 setReferenceCounted(false)
@@ -241,7 +263,7 @@ class ReceiveForegroundService : Service() {
                 hypothesisId = "LAN",
                 location = "ReceiveForegroundService.acquireWifiLock",
                 message = "Wi‑Fi lock acquired",
-                data = mapOf("mode" to mode),
+                data = mapOf("mode" to mode, "interactive" to interactive),
                 runId = "lan-calm"
             )
         }.onFailure {
@@ -257,6 +279,40 @@ class ReceiveForegroundService : Service() {
             }
         }.onFailure { Log.w(TAG, "Wi‑Fi lock release failed", it) }
         wifiLock = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireSessionWakeLock() {
+        if (sessionWakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        runCatching {
+            sessionWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "smsforwarder:lan_listen"
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            AgentDebugLog.log(
+                hypothesisId = "LAN",
+                location = "ReceiveForegroundService.acquireSessionWakeLock",
+                message = "Session wake lock acquired",
+                data = mapOf("interactive" to pm.isInteractive),
+                runId = "lan-calm"
+            )
+        }.onFailure {
+            Log.w(TAG, "Session wake lock acquire failed", it)
+            sessionWakeLock = null
+        }
+    }
+
+    private fun releaseSessionWakeLock() {
+        runCatching {
+            sessionWakeLock?.let { lock ->
+                if (lock.isHeld) lock.release()
+            }
+        }.onFailure { Log.w(TAG, "Session wake lock release failed", it) }
+        sessionWakeLock = null
     }
 
     private fun publishStatus(force: Boolean = false) {
@@ -588,6 +644,19 @@ class ReceiveForegroundService : Service() {
 
         if (server != null && boundHost == host) {
             if (isServerAlive()) {
+                // Hairpin OK is not peer proof — refresh socket after long idle without inbound.
+                val idleMs = SystemClock.elapsedRealtime() - lastBindElapsedMs
+                if (idleMs >= IDLE_FORCE_REBIND_MS && !peerRecentlyHeard()) {
+                    AgentDebugLog.log(
+                        hypothesisId = "RECV_FORCE",
+                        location = "ReceiveForegroundService.ensureListening",
+                        message = "Idle force rebind (self OK, no recent peer)",
+                        data = mapOf("idleMs" to idleMs),
+                        runId = "lan-calm"
+                    )
+                    startLanServer(updateUi = true, forceRebind = true)
+                    return
+                }
                 if (updateUi) handler.post { updateListeningNotification(force = false) }
                 return
             }
@@ -674,6 +743,7 @@ class ReceiveForegroundService : Service() {
         IdleRebindScheduler.cancel(this)
         unregisterNetworkCallbacks()
         releaseWifiLock()
+        releaseSessionWakeLock()
         runBlocking {
             listenMutex.withLock { stopLanServerQuiet() }
         }
@@ -687,6 +757,7 @@ class ReceiveForegroundService : Service() {
         handler.removeCallbacks(bindRetry)
         unregisterNetworkCallbacks()
         releaseWifiLock()
+        releaseSessionWakeLock()
         runBlocking {
             listenMutex.withLock { stopLanServerQuiet() }
         }
@@ -710,6 +781,10 @@ class ReceiveForegroundService : Service() {
         private const val NOTIFICATION_ID = 42
         /** LAN self-heal interval — do not wait for UI resume to recover a dead listen path. */
         private const val WATCHDOG_MS = 75_000L
+        /** Soft ensure: force rebind when socket has been up this long without peer inbound. */
+        private const val IDLE_FORCE_REBIND_MS = 3 * 60_000L
+        /** Notification "LAN OK" only after a peer hit within this window. */
+        private const val PEER_OK_WINDOW_MS = 5 * 60_000L
         private const val BIND_GRACE_MS = 8_000L
         private const val NETWORK_DEBOUNCE_MS = 400L
         private const val PORT_SETTLE_MS = 700L

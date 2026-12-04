@@ -30,7 +30,12 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
                     runId = "lan-recv"
                 )
                 // #endregion
-                ReceiveForegroundService.ensure(context)
+                // Hard rebind after UI close — soft ensure can leave peer TCP dead while self-/health is green.
+                if (prefs.receiveEnabled) {
+                    ReceiveForegroundService.forceRebind(context)
+                } else {
+                    ReceiveForegroundService.ensure(context)
+                }
             }
             AppRole.SENDER -> {
                 if (!prefs.senderEnabled || !prefs.endpointConfigured) return

@@ -11,30 +11,31 @@ import com.smsforwarder.app.net.ReceiveForegroundService
 import com.smsforwarder.app.net.SenderKeepAliveService
 import com.smsforwarder.app.update.UpdateLock
 
-/** Occasional wake if OEM killed services — does not restart every minute. */
+/** Doze-capable wake: receiver force-rebinds listen; sender restarts keep-alive if killed. */
 class KeepAliveAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.applicationContext as? SmsForwarderApp ?: return
         val prefs = app.prefs
         if (UpdateLock.isActive(prefs)) return
-        // #region agent log
         AgentDebugLog.log(
             hypothesisId = "KEEPALIVE",
             location = "KeepAliveAlarmReceiver",
-            message = "Rare keep-alive tick",
+            message = "Keep-alive tick",
             data = mapOf(
                 "role" to prefs.role.name,
                 "receiveEnabled" to prefs.receiveEnabled
             ),
             runId = "lan-calm"
         )
-        // #endregion
         when (prefs.role) {
             AppRole.RECEIVER -> {
-                ReceiveForegroundService.ensure(context)
                 if (prefs.receiveEnabled) {
+                    // Force rebind — soft ensure trusts hairpin and can leave peer TCP dead.
+                    ReceiveForegroundService.forceRebind(context)
                     // Keep-alive must NOT reschedule idle rebind (would push 12h forever).
                     KeepAliveScheduler.schedule(context)
+                } else {
+                    ReceiveForegroundService.ensure(context)
                 }
             }
             AppRole.SENDER -> if (prefs.senderEnabled && prefs.endpointConfigured) {

@@ -95,7 +95,13 @@ class MainActivity : ComponentActivity() {
             when (prefs.role) {
                 AppRole.RECEIVER -> {
                     ServiceWatchdog.scheduleSoon(applicationContext)
-                    runCatching { ReceiveForegroundService.ensure(applicationContext) }
+                    runCatching {
+                        if (prefs.receiveEnabled) {
+                            ReceiveForegroundService.forceRebind(applicationContext)
+                        } else {
+                            ReceiveForegroundService.ensure(applicationContext)
+                        }
+                    }
                 }
                 AppRole.SENDER -> if (prefs.senderEnabled && prefs.endpointConfigured) {
                     ServiceWatchdog.scheduleSoon(applicationContext)
@@ -258,7 +264,11 @@ private fun AppRoot(
                 val role = vm.state.value.role
                 vm.refreshNetworkIdentity()
                 if (role == AppRole.RECEIVER) {
-                    ReceiveForegroundService.ensure(activity)
+                    if (vm.state.value.receiveEnabled) {
+                        ReceiveForegroundService.forceRebind(activity)
+                    } else {
+                        ReceiveForegroundService.ensure(activity)
+                    }
                     vm.refreshPairingQr()
                 }
             }
@@ -438,6 +448,9 @@ private fun AppRoot(
                         val err = vm.setReceiveEnabled(activity, enabled)
                         if (err != null) {
                             Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
+                        } else if (enabled && activity.needsBatteryUnrestricted()) {
+                            // Background LAN needs unrestricted battery; prompt immediately.
+                            activity.requestBatteryUnrestricted()
                         }
                     },
                     onRestartListen = {
